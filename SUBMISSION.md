@@ -38,7 +38,7 @@ Tests enforce: price-yield-price round-trip `< 1e-10`; strict price monotonicity
 ## 6. Empirical Benchmarks
 Environment: `Windows-11-10.0.26300-SP0`, 8-core Intel64 CPU, 7.9 GB RAM, Python 3.12.10, NumPy 2.5.5; `seed=42` synthetic 4Y–30Y fixed bonds.
 - **Baseline loop**: 1k `0.349s` (`2,864.5/s`, `p50=213.2us`), 10k `3.332s` (`3,001.6/s`, `p50=207.4us`), 100k `33.663s` (`2,970.6/s`, `p50=207.7us`, `p99=1,474.1us`).
-- **`cProfile` (10k)**: `generate_schedule` (`5.953s`) and `year_fraction` (`3.332s`) took 82% of runtime.
+- **`cProfile` (10k)**: `generate_schedule` (`5.953s`) and `build_cash_flows` (`3.404s`) took 82% of runtime.
 - **Cached loop**: 1k `0.117s` (`8,525.8/s`, `p50=75.1us`), 10k `1.056s` (`9,468.4/s`, `p50=74.5us`), 100k `11.548s` (`8,659.5/s`, `p50=76.5us`, `p99=480.3us`).
 - **Vectorized NumPy batch**: 1k `0.0202s` (`49,444.2/s`), 10k `0.1023s` (`97,716.9/s`), 100k `1.0179s` (`98,241.9/s`, `10.18us`/bond).
 

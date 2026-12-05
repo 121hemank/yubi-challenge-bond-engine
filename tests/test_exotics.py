@@ -250,3 +250,26 @@ def test_callable_mid_period_call_date() -> None:
     # Final truncated period [2025-01-15, 2025-04-15] accrues 3 months = 2.0 coupon + 101.0 call
     assert res.cash_flows[-1].coupon_amount == pytest.approx(2.0, abs=1e-12)
     assert res.cash_flows[-1].principal_amount == pytest.approx(101.0, abs=1e-12)
+
+
+def test_amortising_monotonicity_in_yield() -> None:
+    terms = BondTermSheet(
+        bond_id="AMORT-MONO",
+        bond_type=BondType.AMORTISING,
+        face_value=100.0,
+        issue_date=date(2024, 1, 15),
+        maturity_date=date(2027, 1, 15),
+        coupon_rate=0.055,
+        frequency=2,
+        day_count=DayCount.ACT_ACT_ICMA,
+        redemption_type=RedemptionType.AMORTISING,
+        amortization_schedule=(
+            AmortizationStep(date=date(2025, 1, 15), amount=30.0),
+            AmortizationStep(date=date(2026, 1, 15), amount=30.0),
+            AmortizationStep(date=date(2027, 1, 15), amount=40.0),
+        ),
+    )
+    settle = date(2024, 7, 15)
+    yields = [-0.02, 0.0, 0.03, 0.06, 0.12]
+    prices = [price_from_yield(terms, y, settlement_date=settle).clean_price for y in yields]
+    assert all(p_hi > p_lo for p_hi, p_lo in zip(prices, prices[1:]))

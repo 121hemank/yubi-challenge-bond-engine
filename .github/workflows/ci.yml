@@ -11,30 +11,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python 3.12.10
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.12.10"
 
       - name: Install pinned dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install -r requirements.lock
-          pip install --no-deps -e .
+          pip install --no-deps --no-build-isolation -e .
 
       - name: Run pytest and CLI demo
         run: |
           pytest -v
           bondengine demo --data-dir data
 
-  docker:
+  make-run:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout clean repository
         uses: actions/checkout@v4
 
-      - name: Build Docker image
-        run: docker build -t bondengine:ci .
-
-      - name: Run tests and demo inside Docker container
-        run: docker run --rm bondengine:ci sh -c "pytest -v && bondengine demo --data-dir data"
+      - name: Run make run and enforce 3-minute budget
+        run: |
+          start_ts=$(date +%s)
+          timeout 180 make run
+          end_ts=$(date +%s)
+          elapsed=$((end_ts - start_ts))
+          echo "make run completed in ${elapsed}s (limit: 180s)"

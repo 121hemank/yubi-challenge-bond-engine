@@ -16,7 +16,7 @@ docker-test:
 	docker run --rm $(IMAGE) pytest -q
 
 run: build
-	docker run --rm $(IMAGE) sh -c "pytest -q && bondengine demo"
+	docker run --rm $(IMAGE) sh -c "pytest -q && bondengine demo --data-dir data"
 
 clean:
 	rm -rf .pytest_cache .hypothesis build dist *.egg-info

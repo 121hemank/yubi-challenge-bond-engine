@@ -7,4 +7,5 @@ pluggy==1.7.0
 Pygments==2.21.0
 pytest==9.2.0
 QuantLib==1.44
+setuptools==84.0.0
 sortedcontainers==2.4.0

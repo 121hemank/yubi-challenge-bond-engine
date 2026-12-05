@@ -99,3 +99,64 @@ def test_cli_error_returns_nonzero(capsys) -> None:
     assert rc == 1
     err = capsys.readouterr().err
     assert "Error:" in err
+
+
+def test_cli_text_outputs_and_clean_price_mode(capsys) -> None:
+    assert (
+        main(
+            [
+                "price",
+                "--term-sheet",
+                "data/sample_bond_fixed.json",
+                "--ytm",
+                "0.05",
+                "--valuation-date",
+                "2025-01-15",
+                "--format",
+                "text",
+            ]
+        )
+        == 0
+    )
+    txt = capsys.readouterr().out
+    assert "Clean Price:" in txt
+    assert "YTM:" in txt
+
+    assert (
+        main(
+            [
+                "price",
+                "--term-sheet",
+                "data/sample_bond_fixed.json",
+                "--clean-price",
+                "100.0",
+                "--settlement-date",
+                "2025-01-15",
+                "--format",
+                "json",
+            ]
+        )
+        == 0
+    )
+    cp_out = json.loads(capsys.readouterr().out)
+    assert cp_out["clean_price"] == pytest_approx(100.0, 1e-6)
+
+    assert (
+        main(
+            [
+                "risk",
+                "--term-sheet",
+                "data/sample_bond_fixed.json",
+                "--ytm",
+                "0.05",
+                "--settlement-date",
+                "2025-01-15",
+                "--format",
+                "text",
+            ]
+        )
+        == 0
+    )
+    r_txt = capsys.readouterr().out
+    assert "Macaulay Duration:" in r_txt
+    assert "DV01:" in r_txt
