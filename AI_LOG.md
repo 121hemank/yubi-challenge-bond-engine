@@ -33,3 +33,8 @@
    - **What happened**: Hypothesis caught a `30/360 Bond Basis` `Preceding` failure (`2023-01-01` -> `2024-01-01`, quarterly) where `cf0.payment_date` rolled to `2023-03-31`, and `test_z_spread_round_trip_and_quantlib_parity` failed on semiannual Z-spread (`0.004088` vs QuantLib `0.004180`).
    - **Diagnosis**: (a) Measuring subsequent `30/360` times from `cf0.payment_date = 2023-03-31` introduced `31`-day non-additivity; anchoring from `cf0.accrual_start` (`yf(anchor, cf_k.payment_date) - yf(anchor, settle)`) handles both `31`-day settlements and `31`-day `cf0` rolls. (b) Periodic Z-spread shifts the periodic zero rate `(1 + (r_f(t) + z)/f)^(-f*t)`, not `DF(t) * (1 + z/f)^(-f*t)`.
    - **Fix**: Anchored non-ICMA `_discount_times` to `cf0.accrual_start` minus accrued fraction, and updated `_curve_pv_and_deriv` and Z-spread lower-bound bracketing to add periodic Z-spread directly to the curve's periodic zero rate.
+
+6. **Post-Phase 7 Audit — Unpinned GitHub Actions runner broke pinned Python `3.12.10` (`.github/workflows/ci.yml`)**
+   - **What happened**: CI run #7 passed `make-run`, while the `test` job failed at `actions/setup-python@v5` with: `The version '3.12.10' with architecture 'x64' was not found for Ubuntu 26.04`.
+   - **Diagnosis**: Pinning `python-version: "3.12.10"` while leaving the runner unpinned as `runs-on: ubuntu-latest` exposed the job when `ubuntu-latest` moved to Ubuntu 26.04, which lacked a `3.12.10` binary cache in `setup-python`.
+   - **Fix**: Pinned `runs-on: ubuntu-24.04` for both `test` and `make-run` jobs in `.github/workflows/ci.yml` while keeping `python-version: "3.12.10"` pinned.
