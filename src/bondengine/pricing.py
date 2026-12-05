@@ -15,6 +15,7 @@ import calendar as py_calendar
 import math
 from dataclasses import dataclass
 from datetime import date, datetime
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -153,6 +154,41 @@ def resolve_settlement_date(
             f"settlement_date ({settle.isoformat()}) must be strictly before maturity_date ({terms.maturity_date.isoformat()})"
         )
     return settle
+
+
+@lru_cache(maxsize=4096)
+def _cached_period_year_fractions(
+    sched: Schedule, day_count: DayCount, comp_freq: int, is_zero: bool, end_of_month: bool
+) -> tuple[float, ...]:
+    """Cache unit period year fractions per immutable (Schedule, DayCount)."""
+    if is_zero:
+        p = sched.periods[0]
+        if day_count == DayCount.ACT_ACT_ICMA:
+            ref_s = _step_months(p.accrual_end, -(12 // comp_freq), end_of_month)
+            return (
+                year_fraction(
+                    p.accrual_start,
+                    p.accrual_end,
+                    day_count,
+                    ref_start=ref_s,
+                    ref_end=p.accrual_end,
+                    frequency=comp_freq,
+                ),
+            )
+        return (year_fraction(p.accrual_start, p.accrual_end, day_count),)
+
+    is_icma = day_count == DayCount.ACT_ACT_ICMA
+    return tuple(
+        year_fraction(
+            p.accrual_start,
+            p.accrual_end,
+            day_count,
+            ref_start=p.ref_start if is_icma else None,
+            ref_end=p.ref_end if is_icma else None,
+            frequency=sched.frequency if is_icma else None,
+        )
+        for p in sched.periods
+    )
 
 
 def _period_year_fraction(terms: BondTermSheet, p: CouponPeriod) -> float:
@@ -311,9 +347,16 @@ def build_cash_flows(
         return tuple(rows)
 
     principals = _period_principal_repayments(terms, sched)
+    yfs = (
+        _cached_period_year_fractions(
+            sched, terms.day_count, terms.effective_compounding_frequency, False, terms.end_of_month
+        )
+        if terms.bond_type in (BondType.FIXED, BondType.AMORTISING)
+        else tuple(_period_year_fraction(terms, p) for p in sched.periods)
+    )
     outstanding = terms.face_value
     for idx, p in enumerate(sched.periods):
-        yf = _period_year_fraction(terms, p)
+        yf = yfs[idx]
         if terms.bond_type == BondType.FLOATING:
             assert curve is not None
             eff_rate = _period_floating_rate(terms, p, yf, curve, fixing_rate)
@@ -404,6 +447,76 @@ def accrued_interest(
             return outstanding * eff_rate * yf_accrued
         outstanding -= principals[idx]
     return 0.0
+
+
+@lru_cache(maxsize=8192)
+def _cached_schedule_discount_times(
+    sched: Schedule,
+    day_count: DayCount,
+    settlement_date: date,
+    comp_freq: int,
+    is_zero: bool,
+    end_of_month: bool,
+) -> tuple[tuple[int, ...], np.ndarray]:
+    """Cache future period indices and cumulative discount times per (Schedule, DayCount, settle)."""
+    future_indices = tuple(
+        idx for idx, p in enumerate(sched.periods) if p.payment_date > settlement_date
+    )
+    if not future_indices:
+        empty = np.empty(0, dtype=np.float64)
+        empty.setflags(write=False)
+        return (), empty
+
+    if is_zero:
+        p0 = sched.periods[future_indices[0]]
+        if day_count == DayCount.ACT_ACT_ICMA:
+            ref_s = _step_months(p0.payment_date, -(12 // comp_freq), end_of_month)
+            t = year_fraction(
+                settlement_date,
+                p0.payment_date,
+                day_count,
+                ref_start=ref_s,
+                ref_end=p0.payment_date,
+                frequency=comp_freq,
+            )
+        else:
+            t = year_fraction(settlement_date, p0.payment_date, day_count)
+        arr = np.array([t], dtype=np.float64)
+        arr.setflags(write=False)
+        return future_indices, arr
+
+    times = np.empty(len(future_indices), dtype=np.float64)
+    if day_count != DayCount.ACT_ACT_ICMA:
+        p0 = sched.periods[future_indices[0]]
+        anchor = p0.accrual_start if settlement_date >= p0.accrual_start else settlement_date
+        accrued_yf = (
+            year_fraction(anchor, settlement_date, day_count)
+            if settlement_date > anchor
+            else 0.0
+        )
+        for out_i, p_idx in enumerate(future_indices):
+            p = sched.periods[p_idx]
+            times[out_i] = year_fraction(anchor, p.payment_date, day_count) - accrued_yf
+        times.setflags(write=False)
+        return future_indices, times
+
+    prev = settlement_date
+    t_cum = 0.0
+    for out_i, p_idx in enumerate(future_indices):
+        p = sched.periods[p_idx]
+        dt = year_fraction(
+            prev,
+            p.payment_date,
+            day_count,
+            ref_start=p.ref_start,
+            ref_end=p.ref_end,
+            frequency=sched.frequency,
+        )
+        t_cum += dt
+        times[out_i] = t_cum
+        prev = p.payment_date
+    times.setflags(write=False)
+    return future_indices, times
 
 
 def _discount_times(
@@ -623,13 +736,28 @@ def price_from_yield(
         return best
 
     all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise ValueError(
-            f"No remaining cash flows after settlement_date {settle.isoformat()}"
+    if terms.bond_type in (BondType.FIXED, BondType.ZERO):
+        future_indices, times = _cached_schedule_discount_times(
+            sched,
+            terms.day_count,
+            settle,
+            comp_freq,
+            terms.bond_type == BondType.ZERO,
+            terms.end_of_month,
         )
+        if not future_indices:
+            raise ValueError(
+                f"No remaining cash flows after settlement_date {settle.isoformat()}"
+            )
+        future_cfs = tuple(all_cfs[i] for i in future_indices)
+    else:
+        future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+        if not future_cfs:
+            raise ValueError(
+                f"No remaining cash flows after settlement_date {settle.isoformat()}"
+            )
+        times = _discount_times(terms, future_cfs, settle, comp_freq)
 
-    times = _discount_times(terms, future_cfs, settle, comp_freq)
     amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
     dirty, _ = _pv_and_deriv(amounts, times, comp_freq, y)
     clean = dirty - accrued
@@ -1218,3 +1346,95 @@ def price_batch(
             row.pop("cash_flows", None)
         results.append(row)
     return results
+
+
+def price_yield_batch_vectorized(
+    terms_list: list[BondTermSheet] | tuple[BondTermSheet, ...],
+    ytms: np.ndarray | list[float],
+    *,
+    settlement_date: date,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized batch pricing for fixed and zero-coupon bonds at a shared settlement date.
+
+    Groups bonds by (Schedule, DayCount, comp_freq), builds a 2D cash-flow matrix per
+    group, and discounts all bonds in each group in a single NumPy broadcast.
+    Returns `(clean_prices, dirty_prices, accrued_interests)` in `float64`.
+    """
+    settle = _require_date(settlement_date, "settlement_date")
+    y_arr = np.asarray(ytms, dtype=np.float64)
+    n = len(terms_list)
+    if len(y_arr) != n:
+        raise ValueError("terms_list and ytms must have equal length")
+
+    clean_out = np.empty(n, dtype=np.float64)
+    dirty_out = np.empty(n, dtype=np.float64)
+    accrued_out = np.empty(n, dtype=np.float64)
+
+    groups: dict[tuple[Schedule, DayCount, int, bool, bool], list[int]] = {}
+    for idx, terms in enumerate(terms_list):
+        if terms.bond_type not in (BondType.FIXED, BondType.ZERO):
+            res = price_from_yield(terms, float(y_arr[idx]), settlement_date=settle)
+            clean_out[idx] = res.clean_price
+            dirty_out[idx] = res.dirty_price
+            accrued_out[idx] = res.accrued_interest
+            continue
+        if settle < terms.issue_date or settle >= terms.maturity_date:
+            raise ValueError(
+                f"settlement_date ({settle.isoformat()}) outside ({terms.issue_date}, {terms.maturity_date}) for {terms.bond_id}"
+            )
+        sched = generate_bond_schedule(terms)
+        comp_freq = terms.effective_compounding_frequency
+        key = (sched, terms.day_count, comp_freq, terms.bond_type == BondType.ZERO, terms.end_of_month)
+        groups.setdefault(key, []).append(idx)
+
+    for (sched, dc, comp_freq, is_zero, eom), indices in groups.items():
+        future_indices, times = _cached_schedule_discount_times(
+            sched, dc, settle, comp_freq, is_zero, eom
+        )
+        if not future_indices:
+            raise ValueError(f"No remaining cash flows after {settle.isoformat()}")
+
+        yfs = _cached_period_year_fractions(sched, dc, comp_freq, is_zero, eom)
+        future_yfs = np.array([yfs[i] for i in future_indices], dtype=np.float64)
+
+        # Compute accrued factor per unit (face_value * coupon_rate) once for the group.
+        acc_factor = 0.0
+        if not is_zero:
+            is_icma = dc == DayCount.ACT_ACT_ICMA
+            for p in sched.periods:
+                if p.accrual_start <= settle < p.accrual_end:
+                    if settle > p.accrual_start:
+                        acc_factor = year_fraction(
+                            p.accrual_start,
+                            settle,
+                            dc,
+                            ref_start=p.ref_start if is_icma else None,
+                            ref_end=p.ref_end if is_icma else None,
+                            frequency=sched.frequency if is_icma else None,
+                        )
+                    break
+
+        idx_arr = np.asarray(indices, dtype=np.intp)
+        faces = np.array([terms_list[i].face_value for i in indices], dtype=np.float64)
+        coupons = np.array([terms_list[i].coupon_rate for i in indices], dtype=np.float64)
+        g_y = y_arr[idx_arr]
+
+        base = 1.0 + g_y / comp_freq
+        if np.any(base <= 0.0):
+            raise ValueError(f"Yield must be > -{comp_freq}")
+
+        # 2D discount matrix: shape (group_size, n_future_cfs)
+        df_mat = np.power(base[:, None], -comp_freq * times[None, :])
+        # Cash flow matrix: (faces * coupons)[:, None] * future_yfs[None, :] + face on final period
+        cf_mat = (faces * coupons)[:, None] * future_yfs[None, :]
+        cf_mat[:, -1] += faces
+
+        dirty_grp = np.einsum("ij,ij->i", cf_mat, df_mat)
+        accrued_grp = faces * coupons * acc_factor
+        clean_grp = dirty_grp - accrued_grp
+
+        dirty_out[idx_arr] = dirty_grp
+        accrued_out[idx_arr] = accrued_grp
+        clean_out[idx_arr] = clean_grp
+
+    return clean_out, dirty_out, accrued_out

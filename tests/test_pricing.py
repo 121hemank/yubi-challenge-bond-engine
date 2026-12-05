@@ -17,6 +17,7 @@ from bondengine.pricing import (
     build_cash_flows,
     price_bond,
     price_from_yield,
+    price_yield_batch_vectorized,
     resolve_settlement_date,
     yield_to_maturity,
 )
@@ -319,3 +320,56 @@ def test_quantlib_parity_fixed_bonds(
         1e-12,
     )
     assert solved_y == pytest.approx(ql_y, abs=1e-8)
+
+
+def test_vectorized_batch_matches_single_bond_pricing() -> None:
+    settle = date(2025, 1, 15)
+    terms_list = [
+        BondTermSheet(
+            bond_id="VEC-1",
+            issue_date=date(2024, 1, 15),
+            maturity_date=date(2029, 1, 15),
+            face_value=100.0,
+            coupon_rate=0.055,
+            frequency=2,
+            day_count=DayCount.ACT_ACT_ICMA,
+        ),
+        BondTermSheet(
+            bond_id="VEC-2",
+            issue_date=date(2024, 1, 15),
+            maturity_date=date(2029, 1, 15),
+            face_value=1000.0,
+            coupon_rate=0.042,
+            frequency=2,
+            day_count=DayCount.ACT_ACT_ICMA,
+        ),
+        BondTermSheet(
+            bond_id="VEC-3",
+            issue_date=date(2023, 7, 15),
+            maturity_date=date(2033, 7, 15),
+            face_value=100.0,
+            coupon_rate=0.06,
+            frequency=4,
+            day_count=DayCount.THIRTY_360_BOND,
+        ),
+        BondTermSheet(
+            bond_id="VEC-ZERO",
+            bond_type=BondType.ZERO,
+            issue_date=date(2024, 1, 15),
+            maturity_date=date(2028, 1, 15),
+            face_value=100.0,
+            coupon_rate=0.0,
+            frequency=0,
+            day_count=DayCount.ACT_365_FIXED,
+        ),
+    ]
+    ytms = [0.048, -0.01, 0.065, 0.045]
+
+    c_vec, d_vec, a_vec = price_yield_batch_vectorized(
+        terms_list, ytms, settlement_date=settle
+    )
+    for i, (terms, y) in enumerate(zip(terms_list, ytms)):
+        single = price_from_yield(terms, y, settlement_date=settle)
+        assert c_vec[i] == pytest.approx(single.clean_price, abs=1e-12)
+        assert d_vec[i] == pytest.approx(single.dirty_price, abs=1e-12)
+        assert a_vec[i] == pytest.approx(single.accrued_interest, abs=1e-12)

@@ -6,6 +6,7 @@ import calendar as py_calendar
 from dataclasses import dataclass
 from datetime import date, datetime
 from enum import Enum
+from functools import lru_cache
 
 from bondengine.calendars import (
     BusinessDayConvention,
@@ -201,8 +202,46 @@ def generate_schedule(
     bdc = parse_business_day_convention(business_day_rule)
     stub = parse_stub_type(stub_type)
 
+    first_cpn = (
+        _require_date(first_coupon_date, "first_coupon_date")
+        if first_coupon_date is not None
+        else None
+    )
+    penult_cpn = (
+        _require_date(penultimate_coupon_date, "penultimate_coupon_date")
+        if penultimate_coupon_date is not None
+        else None
+    )
+
+    return _generate_schedule_cached(
+        issue,
+        maturity,
+        frequency,
+        cal,
+        bdc,
+        stub,
+        end_of_month,
+        accrual_adjusted,
+        first_cpn,
+        penult_cpn,
+    )
+
+
+@lru_cache(maxsize=4096)
+def _generate_schedule_cached(
+    issue: date,
+    maturity: date,
+    frequency: int,
+    cal: Calendar,
+    bdc: BusinessDayConvention,
+    stub: StubType,
+    end_of_month: bool,
+    accrual_adjusted: bool,
+    first_cpn: date | None,
+    penult_cpn: date | None,
+) -> Schedule:
     if frequency == 0:
-        if first_coupon_date is not None or penultimate_coupon_date is not None:
+        if first_cpn is not None or penult_cpn is not None:
             raise ValueError(
                 "Zero-coupon bonds (frequency=0) cannot specify first_coupon_date or penultimate_coupon_date"
             )
@@ -221,16 +260,6 @@ def generate_schedule(
         return Schedule(periods=(period,), frequency=0, end_of_month=False)
 
     period_months = 12 // frequency
-    first_cpn = (
-        _require_date(first_coupon_date, "first_coupon_date")
-        if first_coupon_date is not None
-        else None
-    )
-    penult_cpn = (
-        _require_date(penultimate_coupon_date, "penultimate_coupon_date")
-        if penultimate_coupon_date is not None
-        else None
-    )
 
     if first_cpn is not None and not (issue < first_cpn <= maturity):
         raise ValueError(
