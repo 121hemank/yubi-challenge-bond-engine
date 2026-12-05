@@ -1,7 +1,7 @@
 IMAGE ?= bondengine:latest
 PYTHON ?= python3
 
-.PHONY: build test docker-test run clean
+.PHONY: build test demo docker-test run clean
 
 build:
 	docker build -t $(IMAGE) .
@@ -9,11 +9,14 @@ build:
 test:
 	$(PYTHON) -m pytest -q
 
+demo:
+	$(PYTHON) -m bondengine.cli demo --data-dir data
+
 docker-test:
 	docker run --rm $(IMAGE) pytest -q
 
 run: build
-	docker run --rm $(IMAGE) pytest -q
+	docker run --rm $(IMAGE) sh -c "pytest -q && bondengine demo"
 
 clean:
 	rm -rf .pytest_cache .hypothesis build dist *.egg-info

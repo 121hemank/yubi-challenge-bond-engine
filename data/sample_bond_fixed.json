@@ -1,0 +1,14 @@
+{
+  "bond_id": "SYNTH-FIXED-5Y",
+  "bond_type": "fixed",
+  "face_value": 100.0,
+  "issue_date": "2024-01-15",
+  "maturity_date": "2029-01-15",
+  "coupon_rate": 0.055,
+  "frequency": 2,
+  "day_count": "Actual/Actual ICMA",
+  "business_day_rule": "Modified Following",
+  "calendar": "TARGET",
+  "settlement_lag": 2,
+  "redemption_type": "bullet"
+}

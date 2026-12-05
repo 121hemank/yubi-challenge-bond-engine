@@ -22,8 +22,10 @@ jobs:
           pip install -r requirements.lock
           pip install --no-deps -e .
 
-      - name: Run pytest
-        run: pytest -v
+      - name: Run pytest and CLI demo
+        run: |
+          pytest -v
+          bondengine demo --data-dir data
 
   docker:
     runs-on: ubuntu-latest
@@ -34,5 +36,5 @@ jobs:
       - name: Build Docker image
         run: docker build -t bondengine:ci .
 
-      - name: Run tests inside Docker container
-        run: docker run --rm bondengine:ci pytest -v
+      - name: Run tests and demo inside Docker container
+        run: docker run --rm bondengine:ci sh -c "pytest -v && bondengine demo --data-dir data"

@@ -1,0 +1,104 @@
+{
+  "synthetic": true,
+  "valuation_date": "2025-01-15",
+  "bonds": [
+    {
+      "term_sheet": {
+        "bond_id": "SYNTH-FIXED-5Y",
+        "bond_type": "fixed",
+        "face_value": 100.0,
+        "issue_date": "2024-01-15",
+        "maturity_date": "2029-01-15",
+        "coupon_rate": 0.055,
+        "frequency": 2,
+        "day_count": "Actual/Actual ICMA",
+        "business_day_rule": "Modified Following",
+        "calendar": "TARGET",
+        "settlement_lag": 2,
+        "redemption_type": "bullet"
+      },
+      "z_spread": 0.0045
+    },
+    {
+      "term_sheet": {
+        "bond_id": "SYNTH-ZERO-4Y",
+        "bond_type": "zero",
+        "face_value": 100.0,
+        "issue_date": "2024-01-15",
+        "maturity_date": "2028-01-15",
+        "coupon_rate": 0.0,
+        "frequency": 0,
+        "day_count": "Actual/365 Fixed",
+        "business_day_rule": "Modified Following",
+        "calendar": "TARGET",
+        "settlement_lag": 2,
+        "redemption_type": "bullet"
+      },
+      "ytm": 0.046
+    },
+    {
+      "term_sheet": {
+        "bond_id": "SYNTH-AMORT-4Y",
+        "bond_type": "amortising",
+        "face_value": 100.0,
+        "issue_date": "2024-01-15",
+        "maturity_date": "2028-01-15",
+        "coupon_rate": 0.06,
+        "frequency": 1,
+        "day_count": "30/360 Bond Basis",
+        "business_day_rule": "Modified Following",
+        "calendar": "WEEKENDS",
+        "settlement_lag": 2,
+        "redemption_type": "amortising",
+        "amortization_schedule": [
+          {"date": "2025-01-15", "amount": 25.0},
+          {"date": "2026-01-15", "amount": 25.0},
+          {"date": "2027-01-15", "amount": 25.0},
+          {"date": "2028-01-15", "amount": 25.0}
+        ]
+      },
+      "ytm": 0.052
+    },
+    {
+      "term_sheet": {
+        "bond_id": "SYNTH-FRN-3Y",
+        "bond_type": "floating",
+        "face_value": 100.0,
+        "issue_date": "2024-07-15",
+        "maturity_date": "2027-07-15",
+        "coupon_rate": 0.043,
+        "floating_spread": 0.012,
+        "frequency": 2,
+        "day_count": "Actual/365 Fixed",
+        "business_day_rule": "Modified Following",
+        "calendar": "WEEKENDS",
+        "settlement_lag": 2,
+        "redemption_type": "bullet"
+      },
+      "fixing_rate": 0.044,
+      "z_spread": 0.0025
+    },
+    {
+      "term_sheet": {
+        "bond_id": "SYNTH-CALL-6Y",
+        "bond_type": "callable",
+        "face_value": 100.0,
+        "issue_date": "2024-01-15",
+        "maturity_date": "2030-01-15",
+        "coupon_rate": 0.0725,
+        "frequency": 2,
+        "day_count": "30/360 Bond Basis",
+        "business_day_rule": "Modified Following",
+        "calendar": "WEEKENDS",
+        "settlement_lag": 2,
+        "redemption_type": "bullet",
+        "call_schedule": [
+          {"call_date": "2027-01-15", "call_price": 102.0},
+          {"call_date": "2028-01-15", "call_price": 101.0},
+          {"call_date": "2029-01-15", "call_price": 100.0}
+        ]
+      },
+      "ytm": 0.048
+    }
+  ]
+}

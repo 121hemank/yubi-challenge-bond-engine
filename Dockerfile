@@ -16,4 +16,4 @@ COPY README.md ./
 
 RUN pip install --no-cache-dir --no-deps .
 
-CMD ["pytest", "-q"]
+CMD ["sh", "-c", "pytest -q && bondengine demo"]

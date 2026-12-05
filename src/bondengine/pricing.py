@@ -1092,3 +1092,129 @@ def z_spread(
         tol=tol,
         max_iter=max_iter,
     )
+
+
+def price_batch(
+    items: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    default_curve: ZeroCurve | None = None,
+    default_valuation_date: date | None = None,
+    include_cash_flows: bool = False,
+) -> list[dict[str, Any]]:
+    """Deterministically price a sequence of bond valuation requests.
+
+    Each item is a dict with `term_sheet` (BondTermSheet or dict) plus one
+    pricing specification (`ytm`, `clean_price`, `dirty_price`, or curve mode
+    using `default_curve` / `item["curve"]` and optional `z_spread`).
+    """
+    results: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Batch item {idx} must be a dict")
+        raw_ts = item.get("term_sheet", item)
+        terms = (
+            raw_ts
+            if isinstance(raw_ts, BondTermSheet)
+            else BondTermSheet.from_dict(raw_ts)
+        )
+
+        val_date = (
+            date.fromisoformat(item["valuation_date"])
+            if item.get("valuation_date") is not None
+            else default_valuation_date
+        )
+        settle_date = (
+            date.fromisoformat(item["settlement_date"])
+            if item.get("settlement_date") is not None
+            else None
+        )
+        if settle_date is not None:
+            val_date = None
+
+        curve = default_curve
+        if item.get("curve") is not None:
+            raw_c = item["curve"]
+            curve = raw_c if isinstance(raw_c, ZeroCurve) else ZeroCurve.from_dict(raw_c)
+
+        fixing_rate = (
+            float(item["fixing_rate"]) if item.get("fixing_rate") is not None else None
+        )
+
+        computed_z: float | None = None
+        if item.get("ytm") is not None:
+            priced = price_from_yield(
+                terms,
+                float(item["ytm"]),
+                valuation_date=val_date,
+                settlement_date=settle_date,
+            )
+            if curve is not None:
+                computed_z = z_spread(
+                    terms,
+                    curve,
+                    dirty_price=priced.dirty_price,
+                    settlement_date=priced.settlement_date,
+                    fixing_rate=fixing_rate,
+                )
+        elif item.get("clean_price") is not None or item.get("dirty_price") is not None:
+            cp = float(item["clean_price"]) if item.get("clean_price") is not None else None
+            dp = float(item["dirty_price"]) if item.get("dirty_price") is not None else None
+            if terms.bond_type == BondType.FLOATING:
+                if curve is None:
+                    raise ValueError(f"Batch item {idx} ({terms.bond_id}): floating bond requires a curve")
+                computed_z = z_spread(
+                    terms,
+                    curve,
+                    clean_price=cp,
+                    dirty_price=dp,
+                    valuation_date=val_date,
+                    settlement_date=settle_date,
+                    fixing_rate=fixing_rate,
+                )
+                priced = price_from_curve(
+                    terms,
+                    curve,
+                    z_spread_value=computed_z,
+                    valuation_date=val_date,
+                    settlement_date=settle_date,
+                    fixing_rate=fixing_rate,
+                )
+            else:
+                priced = price_bond(
+                    terms,
+                    clean_price=cp,
+                    dirty_price=dp,
+                    valuation_date=val_date,
+                    settlement_date=settle_date,
+                )
+                if curve is not None:
+                    computed_z = z_spread(
+                        terms,
+                        curve,
+                        dirty_price=priced.dirty_price,
+                        settlement_date=priced.settlement_date,
+                    )
+        elif curve is not None:
+            z_in = float(item.get("z_spread", 0.0))
+            priced = price_from_curve(
+                terms,
+                curve,
+                z_spread_value=z_in,
+                valuation_date=val_date,
+                settlement_date=settle_date,
+                fixing_rate=fixing_rate,
+            )
+            computed_z = z_in
+        else:
+            raise ValueError(
+                f"Batch item {idx} ({terms.bond_id}) must supply ytm, clean_price, dirty_price, or a curve"
+            )
+
+        row = priced.to_dict(rounded=True)
+        row["bond_type"] = terms.bond_type.value
+        if computed_z is not None:
+            row["z_spread"] = round_rate(computed_z)
+        if not include_cash_flows:
+            row.pop("cash_flows", None)
+        results.append(row)
+    return results

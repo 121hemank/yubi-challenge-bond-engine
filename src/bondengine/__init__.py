@@ -8,6 +8,12 @@ from bondengine.calendars import (
 )
 from bondengine.curve import ZeroCurve, parse_tenor_years
 from bondengine.daycount import DayCount, day_count, parse_day_count, year_fraction
+from bondengine.demand import (
+    DemandModel,
+    fit_demand_model,
+    generate_synthetic_demand_data,
+    load_demand_data,
+)
 from bondengine.pricing import (
     CashFlowRow,
     PricingResult,
@@ -15,6 +21,7 @@ from bondengine.pricing import (
     accrued_interest,
     build_cash_flows,
     generate_bond_schedule,
+    price_batch,
     price_bond,
     price_from_curve,
     price_from_yield,
@@ -69,6 +76,7 @@ __all__ = [
     "CouponPeriod",
     "DEFAULT_KEY_TENORS",
     "DayCount",
+    "DemandModel",
     "KeyRateDurationReport",
     "PRICE_DECIMALS",
     "PricingResult",
@@ -86,18 +94,22 @@ __all__ = [
     "day_count",
     "dv01",
     "finite_difference_risk",
+    "fit_demand_model",
     "format_price",
     "format_rate",
     "generate_bond_schedule",
     "generate_schedule",
+    "generate_synthetic_demand_data",
     "get_calendar",
     "key_rate_durations",
+    "load_demand_data",
     "macaulay_duration",
     "modified_duration",
     "parse_business_day_convention",
     "parse_day_count",
     "parse_stub_type",
     "parse_tenor_years",
+    "price_batch",
     "price_bond",
     "price_from_curve",
     "price_from_yield",

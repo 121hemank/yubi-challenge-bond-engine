@@ -1,0 +1,6 @@
+{
+  "synthetic": true,
+  "note": "Synthetic (price, quantity) observations generated deterministically from Q = 10000 * P^(-1.5) with seeded noise.",
+  "prices": [92.0, 94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0, 108.0, 110.0],
+  "quantities": [11.4043, 10.7798, 10.6789, 10.4274, 9.6199, 9.4882, 9.4399, 8.9999, 8.8594, 8.8037]
+}
