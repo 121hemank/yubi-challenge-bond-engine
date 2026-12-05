@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 
+from bondengine.curve import ZeroCurve
 from bondengine.daycount import DayCount, year_fraction
 from bondengine.rounding import round_price, round_rate
 from bondengine.schedule import Schedule, generate_schedule
@@ -262,19 +263,18 @@ def _discount_times(
 
     times = np.empty(len(future_cfs), dtype=np.float64)
     if terms.day_count != DayCount.ACT_ACT_ICMA:
-        # First remaining coupon uses (full_period - accrued) so 30/360 settlements on the 31st
-        # stay consistent with accrued interest; subsequent periods measure from cf0.payment_date
-        # directly to avoid 30/360 non-additivity across intermediate 31st-day rolls (matches QuantLib).
+        # Measure from the active period's accrual_start minus accrued fraction so 30/360
+        # stays consistent with accrued interest on 31st-day settlements and unaffected by
+        # intermediate 31st-day payment rolls (matches QuantLib CashFlows::npv).
         cf0 = future_cfs[0]
-        if settlement_date > cf0.accrual_start:
-            t0 = year_fraction(cf0.accrual_start, cf0.payment_date, terms.day_count) - year_fraction(
-                cf0.accrual_start, settlement_date, terms.day_count
-            )
-        else:
-            t0 = year_fraction(settlement_date, cf0.payment_date, terms.day_count)
-        times[0] = t0
-        for idx, cf in enumerate(future_cfs[1:], start=1):
-            times[idx] = t0 + year_fraction(cf0.payment_date, cf.payment_date, terms.day_count)
+        anchor = cf0.accrual_start if settlement_date >= cf0.accrual_start else settlement_date
+        accrued_yf = (
+            year_fraction(anchor, settlement_date, terms.day_count)
+            if settlement_date > anchor
+            else 0.0
+        )
+        for idx, cf in enumerate(future_cfs):
+            times[idx] = year_fraction(anchor, cf.payment_date, terms.day_count) - accrued_yf
         return times
 
     # Actual/Actual ICMA is period-dependent and compounds step-by-step using each coupon's reference period.
@@ -495,4 +495,223 @@ def price_bond(
         valuation_date=valuation_date,
         settlement_date=settlement_date,
         compounding_frequency=compounding_frequency,
+    )
+
+
+def _curve_pv_and_deriv(
+    amounts: np.ndarray,
+    base_dfs: np.ndarray,
+    t_from_settle: np.ndarray,
+    z: float,
+    compounding: int,
+) -> tuple[float, float]:
+    """Dirty price and dP/dz on a curve with spread `z` (continuous if compounding=0)."""
+    if compounding == 0:
+        spread_dfs = np.exp(-z * t_from_settle)
+        dfs = base_dfs * spread_dfs
+        pv = float(np.dot(amounts, dfs))
+        dp_dz = float(-np.dot(amounts * t_from_settle, dfs))
+        return pv, dp_dz
+    if compounding in (1, 2, 4, 12):
+        # Add periodic spread z directly to the curve's f-compounded zero rate r_f(t):
+        # DF_shifted(t) = (1 + (r_f(t) + z) / f)^(-f*t) = (base_df^(-1/(f*t)) + z / f)^(-f*t).
+        inv_exp = -1.0 / (compounding * t_from_settle)
+        shifted_base = np.power(base_dfs, inv_exp) + z / compounding
+        if np.any(shifted_base <= 0.0):
+            raise ValueError(f"Spread {z} produces non-positive compounding factor")
+        dfs = np.power(shifted_base, -compounding * t_from_settle)
+        pv = float(np.dot(amounts, dfs))
+        dp_dz = float(-np.dot(amounts * t_from_settle, dfs / shifted_base))
+        return pv, dp_dz
+    raise ValueError(f"compounding must be 0 or in (1, 2, 4, 12), got {compounding}")
+
+
+def price_from_curve(
+    terms: BondTermSheet,
+    curve: ZeroCurve,
+    *,
+    z_spread_value: float = 0.0,
+    spread_compounding: int = 0,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding_frequency: int | None = None,
+) -> PricingResult:
+    """Price a fixed or zero-coupon bond by discounting cash flows off a ZeroCurve.
+
+    `z_spread_value` is added to the curve's zero rates (continuous by default when
+    `spread_compounding=0`, or periodic when `spread_compounding` is in {1, 2, 4, 12}).
+    If `settlement_date` is after `curve.valuation_date`, curve discount factors are
+    re-based to `settlement_date` via DF(t) / DF(t_settle).
+    """
+    if valuation_date is None and settlement_date is None:
+        valuation_date = curve.valuation_date
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    if settle < curve.valuation_date:
+        raise ValueError(
+            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
+        )
+
+    sched = generate_bond_schedule(terms)
+    all_cfs = build_cash_flows(terms, schedule=sched)
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
+
+    t_settle = curve.time_from_date(settle)
+    df_settle = curve.discount_factor(t_settle)
+    cf_curve_times = np.array(
+        [curve.time_from_date(cf.payment_date) for cf in future_cfs], dtype=np.float64
+    )
+    base_dfs = curve.discount_factors_at(cf_curve_times) / df_settle
+    t_from_settle = cf_curve_times - t_settle
+    amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+
+    dirty, _ = _curve_pv_and_deriv(
+        amounts, base_dfs, t_from_settle, float(z_spread_value), spread_compounding
+    )
+    accrued = accrued_interest(terms, settle, schedule=sched)
+    clean = dirty - accrued
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    ytm_val = yield_to_maturity(
+        terms,
+        dirty_price=dirty,
+        settlement_date=settle,
+        compounding_frequency=comp_freq,
+    )
+
+    return PricingResult(
+        bond_id=terms.bond_id,
+        settlement_date=settle,
+        clean_price=clean,
+        dirty_price=dirty,
+        accrued_interest=accrued,
+        ytm=ytm_val,
+        compounding_frequency=comp_freq,
+        cash_flows=future_cfs,
+    )
+
+
+def z_spread(
+    terms: BondTermSheet,
+    curve: ZeroCurve,
+    *,
+    clean_price: float | None = None,
+    dirty_price: float | None = None,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding: int = 0,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> float:
+    """Solve for the constant Z-spread (in decimal) over `curve` matching the bond price.
+
+    Uses continuous compounding (`compounding=0`) by default, or periodic compounding
+    (`compounding` in {1, 2, 4, 12}). Solved via safeguarded Newton-Raphson with
+    bisection fallback.
+    """
+    if (clean_price is None) == (dirty_price is None):
+        raise ValueError("Provide exactly one of clean_price or dirty_price")
+    if compounding not in (0, 1, 2, 4, 12):
+        raise ValueError(f"compounding must be 0 or in (1, 2, 4, 12), got {compounding}")
+
+    if valuation_date is None and settlement_date is None:
+        valuation_date = curve.valuation_date
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    if settle < curve.valuation_date:
+        raise ValueError(
+            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
+        )
+
+    sched = generate_bond_schedule(terms)
+    all_cfs = build_cash_flows(terms, schedule=sched)
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise SolverConvergenceError("No remaining cash flows after settlement_date")
+
+    accrued = accrued_interest(terms, settle, schedule=sched)
+    raw_input = clean_price if clean_price is not None else dirty_price
+    if (
+        isinstance(raw_input, bool)
+        or not isinstance(raw_input, (int, float))
+        or not math.isfinite(float(raw_input))
+    ):
+        raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
+
+    target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
+    if target_dirty <= 0.0:
+        raise SolverConvergenceError(
+            f"Target dirty price must be strictly positive, got {target_dirty}"
+        )
+
+    t_settle = curve.time_from_date(settle)
+    df_settle = curve.discount_factor(t_settle)
+    cf_curve_times = np.array(
+        [curve.time_from_date(cf.payment_date) for cf in future_cfs], dtype=np.float64
+    )
+    base_dfs = curve.discount_factors_at(cf_curve_times) / df_settle
+    t_from_settle = cf_curve_times - t_settle
+    amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+
+    # Bracket [lo, hi] safely inside the valid spread domain.
+    if compounding == 0:
+        lo = -0.5
+    else:
+        # Must keep base_df^(-1/(f*t)) + lo/f > 0 for all cash flows.
+        min_r_over_f = float(np.min(np.power(base_dfs, -1.0 / (compounding * t_from_settle))))
+        lo_limit = -compounding * min_r_over_f
+        lo = max(lo_limit * 0.9, -0.5)
+    for _ in range(50):
+        pv_lo, _ = _curve_pv_and_deriv(amounts, base_dfs, t_from_settle, lo, compounding)
+        if pv_lo >= target_dirty:
+            break
+        if compounding == 0:
+            lo -= 0.5
+        else:
+            lo = 0.5 * (lo_limit + lo)
+    else:
+        raise SolverConvergenceError("Failed to bracket lower Z-spread bound")
+
+    hi = 0.5
+    for _ in range(40):
+        pv_hi, _ = _curve_pv_and_deriv(amounts, base_dfs, t_from_settle, hi, compounding)
+        if pv_hi <= target_dirty:
+            break
+        hi *= 2.0
+    else:
+        raise SolverConvergenceError("Failed to bracket upper Z-spread bound")
+
+    scale = max(1.0, terms.face_value, target_dirty)
+    z = 0.0 if lo < 0.0 < hi else 0.5 * (lo + hi)
+
+    for _ in range(max_iter):
+        pv, dp_dz = _curve_pv_and_deriv(amounts, base_dfs, t_from_settle, z, compounding)
+        err = pv - target_dirty
+        if abs(err) <= tol * scale:
+            return z
+
+        if err > 0.0:
+            lo = z
+        else:
+            hi = z
+
+        if abs(dp_dz) > 1e-18:
+            candidate = z - err / dp_dz
+        else:
+            candidate = 0.5 * (lo + hi)
+
+        if not (lo < candidate < hi):
+            candidate = 0.5 * (lo + hi)
+
+        if abs(candidate - z) <= tol * 1e-2:
+            pv_c, _ = _curve_pv_and_deriv(amounts, base_dfs, t_from_settle, candidate, compounding)
+            if abs(pv_c - target_dirty) <= tol * scale * 100.0:
+                return candidate
+        z = candidate
+
+    raise SolverConvergenceError(
+        f"Z-spread solver did not converge within {max_iter} iterations"
     )
