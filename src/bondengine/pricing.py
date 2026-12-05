@@ -1,4 +1,13 @@
-"""Fixed and zero-coupon bond pricing, accrued interest, and YTM solver."""
+"""Bond pricing, accrued interest, YTM, and Z-spread solvers.
+
+Supports:
+- Fixed-rate bullet bonds
+- Zero-coupon bonds
+- Amortising bonds (principal repayments per amortization schedule)
+- Floating-rate notes (forward rate projection from ZeroCurve)
+- Callable bonds (priced to worst: deterministic minimum across call/maturity
+  workouts; NOT option-adjusted / OAS)
+"""
 
 from __future__ import annotations
 
@@ -13,8 +22,8 @@ import numpy as np
 from bondengine.curve import ZeroCurve
 from bondengine.daycount import DayCount, year_fraction
 from bondengine.rounding import round_price, round_rate
-from bondengine.schedule import Schedule, generate_schedule
-from bondengine.termsheet import BondTermSheet, BondType
+from bondengine.schedule import CouponPeriod, Schedule, generate_schedule
+from bondengine.termsheet import BondTermSheet, BondType, CallOption
 
 
 class SolverConvergenceError(ValueError):
@@ -23,7 +32,7 @@ class SolverConvergenceError(ValueError):
 
 @dataclass(frozen=True)
 class CashFlowRow:
-    """Single contractual bond cash flow."""
+    """Single contractual or projected bond cash flow."""
 
     period_index: int
     accrual_start: date
@@ -62,11 +71,14 @@ class PricingResult:
     ytm: float
     compounding_frequency: int
     cash_flows: tuple[CashFlowRow, ...]
+    workout_date: date | None = None
+    workout_type: str = "maturity"
+    is_option_adjusted: bool = False
 
     def to_dict(self, *, rounded: bool = True) -> dict[str, Any]:
         p_fmt = round_price if rounded else float
         r_fmt = round_rate if rounded else float
-        return {
+        out: dict[str, Any] = {
             "bond_id": self.bond_id,
             "settlement_date": self.settlement_date.isoformat(),
             "clean_price": p_fmt(self.clean_price),
@@ -76,6 +88,13 @@ class PricingResult:
             "compounding_frequency": self.compounding_frequency,
             "cash_flows": [cf.to_dict(rounded=rounded) for cf in self.cash_flows],
         }
+        if self.workout_date is not None:
+            out["workout_date"] = self.workout_date.isoformat()
+            out["workout_type"] = self.workout_type
+            out["is_option_adjusted"] = self.is_option_adjusted
+            if self.workout_type == "call" or not self.is_option_adjusted:
+                out["pricing_note"] = "Priced to worst; not option-adjusted"
+        return out
 
 
 def _require_date(value: object, name: str) -> date:
@@ -136,17 +155,68 @@ def resolve_settlement_date(
     return settle
 
 
+def _period_year_fraction(terms: BondTermSheet, p: CouponPeriod) -> float:
+    is_icma = terms.day_count == DayCount.ACT_ACT_ICMA
+    return year_fraction(
+        p.accrual_start,
+        p.accrual_end,
+        terms.day_count,
+        ref_start=p.ref_start if is_icma else None,
+        ref_end=p.ref_end if is_icma else None,
+        frequency=terms.frequency if is_icma else None,
+    )
+
+
+def _period_principal_repayments(
+    terms: BondTermSheet, sched: Schedule
+) -> list[float]:
+    """Allocate scheduled principal repayments across coupon periods."""
+    n_periods = len(sched.periods)
+    if not terms.amortization_schedule:
+        principals = [0.0] * n_periods
+        principals[-1] = terms.face_value
+        return principals
+
+    principals = [0.0] * n_periods
+    for step in terms.amortization_schedule:
+        matched = False
+        for idx, p in enumerate(sched.periods):
+            if p.accrual_start < step.date <= p.accrual_end:
+                principals[idx] += step.amount
+                matched = True
+                break
+        if not matched:
+            # Fallback if accrual_adjusted shifted boundary slightly
+            principals[-1] += step.amount
+    return principals
+
+
+def _period_floating_rate(
+    terms: BondTermSheet,
+    p: CouponPeriod,
+    yf_period: float,
+    curve: ZeroCurve,
+    fixing_rate: float | None,
+) -> float:
+    """Determine index rate + floating_spread for a floating-rate coupon period."""
+    if p.accrual_start < curve.valuation_date:
+        index_rate = terms.coupon_rate if fixing_rate is None else float(fixing_rate)
+    else:
+        df_start = curve.discount_factor(p.accrual_start)
+        df_end = curve.discount_factor(p.accrual_end)
+        index_rate = (df_start / df_end - 1.0) / yf_period
+    return index_rate + terms.floating_spread
+
+
 def build_cash_flows(
     terms: BondTermSheet,
     *,
     schedule: Schedule | None = None,
+    curve: ZeroCurve | None = None,
+    fixing_rate: float | None = None,
+    call_option: CallOption | None = None,
 ) -> tuple[CashFlowRow, ...]:
-    """Build the full contractual cash-flow table for fixed or zero-coupon bonds."""
-    if terms.bond_type not in (BondType.FIXED, BondType.ZERO):
-        raise NotImplementedError(
-            f"Bond type '{terms.bond_type.value}' pricing will be implemented in Phase 5"
-        )
-
+    """Build the full contractual (or forward-projected) cash-flow table."""
     sched = schedule or generate_bond_schedule(terms)
     rows: list[CashFlowRow] = []
 
@@ -181,18 +251,76 @@ def build_cash_flows(
         )
         return tuple(rows)
 
-    n_periods = len(sched.periods)
-    for p in sched.periods:
-        yf = year_fraction(
-            p.accrual_start,
-            p.accrual_end,
-            terms.day_count,
-            ref_start=p.ref_start if terms.day_count == DayCount.ACT_ACT_ICMA else None,
-            ref_end=p.ref_end if terms.day_count == DayCount.ACT_ACT_ICMA else None,
-            frequency=terms.frequency if terms.day_count == DayCount.ACT_ACT_ICMA else None,
+    if terms.bond_type == BondType.FLOATING and curve is None:
+        raise ValueError(
+            "Floating-rate bond cash flows require a ZeroCurve for forward rate projection"
         )
-        coupon = terms.face_value * terms.coupon_rate * yf
-        principal = terms.face_value if p.index == n_periods else 0.0
+
+    # Truncated schedule if evaluating a specific callable workout.
+    if call_option is not None:
+        cal = terms.get_calendar()
+        call_d = call_option.call_date
+        for p in sched.periods:
+            if p.accrual_end <= call_d:
+                yf = _period_year_fraction(terms, p)
+                coupon = terms.face_value * terms.coupon_rate * yf
+                principal = call_option.call_price if p.accrual_end == call_d else 0.0
+                rows.append(
+                    CashFlowRow(
+                        period_index=p.index,
+                        accrual_start=p.accrual_start,
+                        accrual_end=p.accrual_end,
+                        payment_date=p.payment_date,
+                        year_fraction=yf,
+                        coupon_amount=coupon,
+                        principal_amount=principal,
+                        total_cash_flow=coupon + principal,
+                        ref_start=p.ref_start,
+                        ref_end=p.ref_end,
+                    )
+                )
+                if p.accrual_end == call_d:
+                    break
+            elif p.accrual_start < call_d < p.accrual_end:
+                is_icma = terms.day_count == DayCount.ACT_ACT_ICMA
+                yf = year_fraction(
+                    p.accrual_start,
+                    call_d,
+                    terms.day_count,
+                    ref_start=p.ref_start if is_icma else None,
+                    ref_end=p.ref_end if is_icma else None,
+                    frequency=terms.frequency if is_icma else None,
+                )
+                coupon = terms.face_value * terms.coupon_rate * yf
+                pay_d = cal.adjust(call_d, terms.business_day_rule)
+                rows.append(
+                    CashFlowRow(
+                        period_index=p.index,
+                        accrual_start=p.accrual_start,
+                        accrual_end=call_d,
+                        payment_date=pay_d,
+                        year_fraction=yf,
+                        coupon_amount=coupon,
+                        principal_amount=call_option.call_price,
+                        total_cash_flow=coupon + call_option.call_price,
+                        ref_start=p.ref_start,
+                        ref_end=p.ref_end,
+                    )
+                )
+                break
+        return tuple(rows)
+
+    principals = _period_principal_repayments(terms, sched)
+    outstanding = terms.face_value
+    for idx, p in enumerate(sched.periods):
+        yf = _period_year_fraction(terms, p)
+        if terms.bond_type == BondType.FLOATING:
+            assert curve is not None
+            eff_rate = _period_floating_rate(terms, p, yf, curve, fixing_rate)
+        else:
+            eff_rate = terms.coupon_rate
+        coupon = outstanding * eff_rate * yf
+        principal = principals[idx]
         rows.append(
             CashFlowRow(
                 period_index=p.index,
@@ -207,7 +335,28 @@ def build_cash_flows(
                 ref_end=p.ref_end,
             )
         )
+        outstanding -= principal
     return tuple(rows)
+
+
+def remaining_notional(
+    terms: BondTermSheet,
+    settlement_date: date,
+    *,
+    schedule: Schedule | None = None,
+) -> float:
+    """Return remaining outstanding principal notional as of settlement_date."""
+    settle = _require_date(settlement_date, "settlement_date")
+    if not terms.amortization_schedule:
+        return terms.face_value
+    sched = schedule or generate_bond_schedule(terms)
+    principals = _period_principal_repayments(terms, sched)
+    outstanding = terms.face_value
+    for idx, p in enumerate(sched.periods):
+        if settle < p.accrual_end:
+            return outstanding
+        outstanding -= principals[idx]
+    return max(0.0, outstanding)
 
 
 def accrued_interest(
@@ -215,26 +364,45 @@ def accrued_interest(
     settlement_date: date,
     *,
     schedule: Schedule | None = None,
+    curve: ZeroCurve | None = None,
+    fixing_rate: float | None = None,
 ) -> float:
     """Compute accrued interest on settlement_date in full float64 precision."""
     settle = _require_date(settlement_date, "settlement_date")
-    if terms.bond_type == BondType.ZERO or terms.coupon_rate == 0.0:
+    if terms.bond_type == BondType.ZERO:
+        return 0.0
+    if terms.bond_type != BondType.FLOATING and terms.coupon_rate == 0.0:
         return 0.0
 
     sched = schedule or generate_bond_schedule(terms)
-    for p in sched.periods:
+    principals = _period_principal_repayments(terms, sched)
+    outstanding = terms.face_value
+    is_icma = terms.day_count == DayCount.ACT_ACT_ICMA
+
+    for idx, p in enumerate(sched.periods):
         if p.accrual_start <= settle < p.accrual_end:
             if settle == p.accrual_start:
                 return 0.0
-            yf = year_fraction(
+            yf_accrued = year_fraction(
                 p.accrual_start,
                 settle,
                 terms.day_count,
-                ref_start=p.ref_start if terms.day_count == DayCount.ACT_ACT_ICMA else None,
-                ref_end=p.ref_end if terms.day_count == DayCount.ACT_ACT_ICMA else None,
-                frequency=terms.frequency if terms.day_count == DayCount.ACT_ACT_ICMA else None,
+                ref_start=p.ref_start if is_icma else None,
+                ref_end=p.ref_end if is_icma else None,
+                frequency=terms.frequency if is_icma else None,
             )
-            return terms.face_value * terms.coupon_rate * yf
+            if terms.bond_type == BondType.FLOATING:
+                if fixing_rate is not None:
+                    eff_rate = float(fixing_rate) + terms.floating_spread
+                elif curve is not None and p.accrual_start >= curve.valuation_date:
+                    yf_full = _period_year_fraction(terms, p)
+                    eff_rate = _period_floating_rate(terms, p, yf_full, curve, fixing_rate)
+                else:
+                    eff_rate = terms.coupon_rate + terms.floating_spread
+            else:
+                eff_rate = terms.coupon_rate
+            return outstanding * eff_rate * yf_accrued
+        outstanding -= principals[idx]
     return 0.0
 
 
@@ -309,101 +477,19 @@ def _pv_and_deriv(
     return pv, dp_dy
 
 
-def price_from_yield(
+def _solve_ytm_for_cash_flows(
     terms: BondTermSheet,
-    ytm: float,
+    future_cfs: tuple[CashFlowRow, ...],
+    settle: date,
+    target_dirty: float,
+    comp_freq: int,
     *,
-    valuation_date: date | None = None,
-    settlement_date: date | None = None,
-    compounding_frequency: int | None = None,
-) -> PricingResult:
-    """Price a fixed or zero-coupon bond from a periodic-compounded YTM."""
-    if isinstance(ytm, bool) or not isinstance(ytm, (int, float)) or not math.isfinite(float(ytm)):
-        raise ValueError(f"ytm must be a finite number, got {ytm!r}")
-    y = float(ytm)
-
-    comp_freq = compounding_frequency or terms.effective_compounding_frequency
-    if comp_freq not in (1, 2, 4, 12):
-        raise ValueError(f"compounding_frequency must be in (1, 2, 4, 12), got {comp_freq}")
-    if 1.0 + y / comp_freq <= 0.0:
-        raise ValueError(f"ytm ({y}) must be strictly greater than -{comp_freq}")
-
-    settle = resolve_settlement_date(
-        terms, valuation_date=valuation_date, settlement_date=settlement_date
-    )
-    sched = generate_bond_schedule(terms)
-    all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise ValueError(
-            f"No remaining cash flows after settlement_date {settle.isoformat()}"
-        )
-
-    times = _discount_times(terms, future_cfs, settle, comp_freq)
-    amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
-    dirty, _ = _pv_and_deriv(amounts, times, comp_freq, y)
-    accrued = accrued_interest(terms, settle, schedule=sched)
-    clean = dirty - accrued
-
-    return PricingResult(
-        bond_id=terms.bond_id,
-        settlement_date=settle,
-        clean_price=clean,
-        dirty_price=dirty,
-        accrued_interest=accrued,
-        ytm=y,
-        compounding_frequency=comp_freq,
-        cash_flows=future_cfs,
-    )
-
-
-def yield_to_maturity(
-    terms: BondTermSheet,
-    *,
-    clean_price: float | None = None,
-    dirty_price: float | None = None,
-    valuation_date: date | None = None,
-    settlement_date: date | None = None,
-    compounding_frequency: int | None = None,
     tol: float = 1e-12,
     max_iter: int = 100,
 ) -> float:
-    """Solve for periodic-compounded YTM using Newton-Raphson with bisection fallback."""
-    if (clean_price is None) == (dirty_price is None):
-        raise ValueError("Provide exactly one of clean_price or dirty_price")
-
-    comp_freq = compounding_frequency or terms.effective_compounding_frequency
-    if comp_freq not in (1, 2, 4, 12):
-        raise ValueError(f"compounding_frequency must be in (1, 2, 4, 12), got {comp_freq}")
-
-    settle = resolve_settlement_date(
-        terms, valuation_date=valuation_date, settlement_date=settlement_date
-    )
-    sched = generate_bond_schedule(terms)
-    all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise SolverConvergenceError("No remaining cash flows after settlement_date")
-
-    accrued = accrued_interest(terms, settle, schedule=sched)
-    raw_input = clean_price if clean_price is not None else dirty_price
-    if (
-        isinstance(raw_input, bool)
-        or not isinstance(raw_input, (int, float))
-        or not math.isfinite(float(raw_input))
-    ):
-        raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
-
-    target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
-    if target_dirty <= 0.0:
-        raise SolverConvergenceError(
-            f"Target dirty price must be strictly positive, got {target_dirty}"
-        )
-
     times = _discount_times(terms, future_cfs, settle, comp_freq)
     amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
 
-    # Establish a valid sign-changing bracket [lo, hi] inside (-comp_freq, +inf).
     lo = max(-comp_freq * 0.99, -0.95)
     for _ in range(60):
         pv_lo, _ = _pv_and_deriv(amounts, times, comp_freq, lo)
@@ -442,7 +528,6 @@ def yield_to_maturity(
         else:
             candidate = 0.5 * (lo + hi)
 
-        # Safeguard: fall back to bisection if Newton escapes (lo, hi).
         if not (lo < candidate < hi):
             candidate = 0.5 * (lo + hi)
 
@@ -454,6 +539,191 @@ def yield_to_maturity(
 
     raise SolverConvergenceError(
         f"YTM solver did not converge within {max_iter} iterations"
+    )
+
+
+def _callable_workouts(
+    terms: BondTermSheet, settle: date, sched: Schedule
+) -> list[tuple[date, str, CallOption | None]]:
+    """Return remaining workout candidates [(workout_date, workout_type, call_option)]."""
+    workouts: list[tuple[date, str, CallOption | None]] = [
+        (terms.maturity_date, "maturity", None)
+    ]
+    for opt in terms.call_schedule:
+        if opt.call_date > settle:
+            # Verify at least one cash flow occurs after settlement for this call
+            cal_pay = terms.get_calendar().adjust(opt.call_date, terms.business_day_rule)
+            if cal_pay > settle:
+                workouts.append((opt.call_date, "call", opt))
+    return workouts
+
+
+def price_from_yield(
+    terms: BondTermSheet,
+    ytm: float,
+    *,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding_frequency: int | None = None,
+) -> PricingResult:
+    """Price a bond from a periodic-compounded YTM.
+
+    Callable bonds are priced to worst (minimum clean price across maturity and all
+    remaining call dates; not option-adjusted). Floating-rate bonds require a curve
+    via `price_from_curve`.
+    """
+    if terms.bond_type == BondType.FLOATING:
+        raise ValueError(
+            "Floating-rate bonds require a ZeroCurve for forward projection; use price_from_curve()"
+        )
+    if isinstance(ytm, bool) or not isinstance(ytm, (int, float)) or not math.isfinite(float(ytm)):
+        raise ValueError(f"ytm must be a finite number, got {ytm!r}")
+    y = float(ytm)
+
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    if comp_freq not in (1, 2, 4, 12):
+        raise ValueError(f"compounding_frequency must be in (1, 2, 4, 12), got {comp_freq}")
+    if 1.0 + y / comp_freq <= 0.0:
+        raise ValueError(f"ytm ({y}) must be strictly greater than -{comp_freq}")
+
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    sched = generate_bond_schedule(terms)
+    accrued = accrued_interest(terms, settle, schedule=sched)
+
+    if terms.bond_type == BondType.CALLABLE:
+        best: PricingResult | None = None
+        for w_date, w_type, call_opt in _callable_workouts(terms, settle, sched):
+            all_cfs = build_cash_flows(terms, schedule=sched, call_option=call_opt)
+            future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+            if not future_cfs:
+                continue
+            times = _discount_times(terms, future_cfs, settle, comp_freq)
+            amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+            dirty, _ = _pv_and_deriv(amounts, times, comp_freq, y)
+            clean = dirty - accrued
+            candidate = PricingResult(
+                bond_id=terms.bond_id,
+                settlement_date=settle,
+                clean_price=clean,
+                dirty_price=dirty,
+                accrued_interest=accrued,
+                ytm=y,
+                compounding_frequency=comp_freq,
+                cash_flows=future_cfs,
+                workout_date=w_date,
+                workout_type=w_type,
+                is_option_adjusted=False,
+            )
+            if best is None or candidate.clean_price < best.clean_price:
+                best = candidate
+        if best is None:
+            raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
+        return best
+
+    all_cfs = build_cash_flows(terms, schedule=sched)
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise ValueError(
+            f"No remaining cash flows after settlement_date {settle.isoformat()}"
+        )
+
+    times = _discount_times(terms, future_cfs, settle, comp_freq)
+    amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+    dirty, _ = _pv_and_deriv(amounts, times, comp_freq, y)
+    clean = dirty - accrued
+
+    return PricingResult(
+        bond_id=terms.bond_id,
+        settlement_date=settle,
+        clean_price=clean,
+        dirty_price=dirty,
+        accrued_interest=accrued,
+        ytm=y,
+        compounding_frequency=comp_freq,
+        cash_flows=future_cfs,
+    )
+
+
+def yield_to_maturity(
+    terms: BondTermSheet,
+    *,
+    clean_price: float | None = None,
+    dirty_price: float | None = None,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding_frequency: int | None = None,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> float:
+    """Solve for periodic-compounded YTM (or Yield-to-Worst for callable bonds)."""
+    if terms.bond_type == BondType.FLOATING:
+        raise ValueError(
+            "Floating-rate bonds require a ZeroCurve for forward cash-flow projection"
+        )
+    if (clean_price is None) == (dirty_price is None):
+        raise ValueError("Provide exactly one of clean_price or dirty_price")
+
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    if comp_freq not in (1, 2, 4, 12):
+        raise ValueError(f"compounding_frequency must be in (1, 2, 4, 12), got {comp_freq}")
+
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    sched = generate_bond_schedule(terms)
+    accrued = accrued_interest(terms, settle, schedule=sched)
+
+    raw_input = clean_price if clean_price is not None else dirty_price
+    if (
+        isinstance(raw_input, bool)
+        or not isinstance(raw_input, (int, float))
+        or not math.isfinite(float(raw_input))
+    ):
+        raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
+
+    target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
+    if target_dirty <= 0.0:
+        raise SolverConvergenceError(
+            f"Target dirty price must be strictly positive, got {target_dirty}"
+        )
+
+    if terms.bond_type == BondType.CALLABLE:
+        yields: list[float] = []
+        for _, _, call_opt in _callable_workouts(terms, settle, sched):
+            all_cfs = build_cash_flows(terms, schedule=sched, call_option=call_opt)
+            future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+            if not future_cfs:
+                continue
+            yields.append(
+                _solve_ytm_for_cash_flows(
+                    terms,
+                    future_cfs,
+                    settle,
+                    target_dirty,
+                    comp_freq,
+                    tol=tol,
+                    max_iter=max_iter,
+                )
+            )
+        if not yields:
+            raise SolverConvergenceError("No remaining cash flows after settlement_date")
+        return min(yields)
+
+    all_cfs = build_cash_flows(terms, schedule=sched)
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise SolverConvergenceError("No remaining cash flows after settlement_date")
+
+    return _solve_ytm_for_cash_flows(
+        terms,
+        future_cfs,
+        settle,
+        target_dirty,
+        comp_freq,
+        tol=tol,
+        max_iter=max_iter,
     )
 
 
@@ -489,13 +759,54 @@ def price_bond(
         settlement_date=settlement_date,
         compounding_frequency=compounding_frequency,
     )
-    return price_from_yield(
-        terms,
-        solved_y,
-        valuation_date=valuation_date,
-        settlement_date=settlement_date,
-        compounding_frequency=compounding_frequency,
+    if terms.bond_type != BondType.CALLABLE:
+        return price_from_yield(
+            terms,
+            solved_y,
+            valuation_date=valuation_date,
+            settlement_date=settlement_date,
+            compounding_frequency=compounding_frequency,
+        )
+
+    # For callable bonds, pick the exact workout that matches solved_y (YTW).
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
     )
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    sched = generate_bond_schedule(terms)
+    accrued = accrued_interest(terms, settle, schedule=sched)
+    target_dirty = (
+        float(clean_price) + accrued if clean_price is not None else float(dirty_price)  # type: ignore[arg-type]
+    )
+
+    best_res: PricingResult | None = None
+    best_diff = float("inf")
+    for w_date, w_type, call_opt in _callable_workouts(terms, settle, sched):
+        all_cfs = build_cash_flows(terms, schedule=sched, call_option=call_opt)
+        future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+        if not future_cfs:
+            continue
+        times = _discount_times(terms, future_cfs, settle, comp_freq)
+        amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+        dirty, _ = _pv_and_deriv(amounts, times, comp_freq, solved_y)
+        diff = abs(dirty - target_dirty)
+        if diff < best_diff:
+            best_diff = diff
+            best_res = PricingResult(
+                bond_id=terms.bond_id,
+                settlement_date=settle,
+                clean_price=dirty - accrued,
+                dirty_price=dirty,
+                accrued_interest=accrued,
+                ytm=solved_y,
+                compounding_frequency=comp_freq,
+                cash_flows=future_cfs,
+                workout_date=w_date,
+                workout_type=w_type,
+                is_option_adjusted=False,
+            )
+    assert best_res is not None
+    return best_res
 
 
 def _curve_pv_and_deriv(
@@ -526,127 +837,17 @@ def _curve_pv_and_deriv(
     raise ValueError(f"compounding must be 0 or in (1, 2, 4, 12), got {compounding}")
 
 
-def price_from_curve(
+def _solve_z_for_cash_flows(
     terms: BondTermSheet,
+    future_cfs: tuple[CashFlowRow, ...],
     curve: ZeroCurve,
+    settle: date,
+    target_dirty: float,
+    compounding: int,
     *,
-    z_spread_value: float = 0.0,
-    spread_compounding: int = 0,
-    valuation_date: date | None = None,
-    settlement_date: date | None = None,
-    compounding_frequency: int | None = None,
-) -> PricingResult:
-    """Price a fixed or zero-coupon bond by discounting cash flows off a ZeroCurve.
-
-    `z_spread_value` is added to the curve's zero rates (continuous by default when
-    `spread_compounding=0`, or periodic when `spread_compounding` is in {1, 2, 4, 12}).
-    If `settlement_date` is after `curve.valuation_date`, curve discount factors are
-    re-based to `settlement_date` via DF(t) / DF(t_settle).
-    """
-    if valuation_date is None and settlement_date is None:
-        valuation_date = curve.valuation_date
-    settle = resolve_settlement_date(
-        terms, valuation_date=valuation_date, settlement_date=settlement_date
-    )
-    if settle < curve.valuation_date:
-        raise ValueError(
-            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
-        )
-
-    sched = generate_bond_schedule(terms)
-    all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
-
-    t_settle = curve.time_from_date(settle)
-    df_settle = curve.discount_factor(t_settle)
-    cf_curve_times = np.array(
-        [curve.time_from_date(cf.payment_date) for cf in future_cfs], dtype=np.float64
-    )
-    base_dfs = curve.discount_factors_at(cf_curve_times) / df_settle
-    t_from_settle = cf_curve_times - t_settle
-    amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
-
-    dirty, _ = _curve_pv_and_deriv(
-        amounts, base_dfs, t_from_settle, float(z_spread_value), spread_compounding
-    )
-    accrued = accrued_interest(terms, settle, schedule=sched)
-    clean = dirty - accrued
-    comp_freq = compounding_frequency or terms.effective_compounding_frequency
-    ytm_val = yield_to_maturity(
-        terms,
-        dirty_price=dirty,
-        settlement_date=settle,
-        compounding_frequency=comp_freq,
-    )
-
-    return PricingResult(
-        bond_id=terms.bond_id,
-        settlement_date=settle,
-        clean_price=clean,
-        dirty_price=dirty,
-        accrued_interest=accrued,
-        ytm=ytm_val,
-        compounding_frequency=comp_freq,
-        cash_flows=future_cfs,
-    )
-
-
-def z_spread(
-    terms: BondTermSheet,
-    curve: ZeroCurve,
-    *,
-    clean_price: float | None = None,
-    dirty_price: float | None = None,
-    valuation_date: date | None = None,
-    settlement_date: date | None = None,
-    compounding: int = 0,
     tol: float = 1e-12,
     max_iter: int = 100,
 ) -> float:
-    """Solve for the constant Z-spread (in decimal) over `curve` matching the bond price.
-
-    Uses continuous compounding (`compounding=0`) by default, or periodic compounding
-    (`compounding` in {1, 2, 4, 12}). Solved via safeguarded Newton-Raphson with
-    bisection fallback.
-    """
-    if (clean_price is None) == (dirty_price is None):
-        raise ValueError("Provide exactly one of clean_price or dirty_price")
-    if compounding not in (0, 1, 2, 4, 12):
-        raise ValueError(f"compounding must be 0 or in (1, 2, 4, 12), got {compounding}")
-
-    if valuation_date is None and settlement_date is None:
-        valuation_date = curve.valuation_date
-    settle = resolve_settlement_date(
-        terms, valuation_date=valuation_date, settlement_date=settlement_date
-    )
-    if settle < curve.valuation_date:
-        raise ValueError(
-            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
-        )
-
-    sched = generate_bond_schedule(terms)
-    all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise SolverConvergenceError("No remaining cash flows after settlement_date")
-
-    accrued = accrued_interest(terms, settle, schedule=sched)
-    raw_input = clean_price if clean_price is not None else dirty_price
-    if (
-        isinstance(raw_input, bool)
-        or not isinstance(raw_input, (int, float))
-        or not math.isfinite(float(raw_input))
-    ):
-        raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
-
-    target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
-    if target_dirty <= 0.0:
-        raise SolverConvergenceError(
-            f"Target dirty price must be strictly positive, got {target_dirty}"
-        )
-
     t_settle = curve.time_from_date(settle)
     df_settle = curve.discount_factor(t_settle)
     cf_curve_times = np.array(
@@ -656,22 +857,19 @@ def z_spread(
     t_from_settle = cf_curve_times - t_settle
     amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
 
-    # Bracket [lo, hi] safely inside the valid spread domain.
     if compounding == 0:
         lo = -0.5
+        lo_limit = float("-inf")
     else:
-        # Must keep base_df^(-1/(f*t)) + lo/f > 0 for all cash flows.
         min_r_over_f = float(np.min(np.power(base_dfs, -1.0 / (compounding * t_from_settle))))
         lo_limit = -compounding * min_r_over_f
         lo = max(lo_limit * 0.9, -0.5)
+
     for _ in range(50):
         pv_lo, _ = _curve_pv_and_deriv(amounts, base_dfs, t_from_settle, lo, compounding)
         if pv_lo >= target_dirty:
             break
-        if compounding == 0:
-            lo -= 0.5
-        else:
-            lo = 0.5 * (lo_limit + lo)
+        lo = lo - 0.5 if compounding == 0 else 0.5 * (lo_limit + lo)
     else:
         raise SolverConvergenceError("Failed to bracket lower Z-spread bound")
 
@@ -714,4 +912,183 @@ def z_spread(
 
     raise SolverConvergenceError(
         f"Z-spread solver did not converge within {max_iter} iterations"
+    )
+
+
+def price_from_curve(
+    terms: BondTermSheet,
+    curve: ZeroCurve,
+    *,
+    z_spread_value: float = 0.0,
+    spread_compounding: int = 0,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding_frequency: int | None = None,
+    fixing_rate: float | None = None,
+) -> PricingResult:
+    """Price any supported bond type by discounting cash flows off a ZeroCurve.
+
+    Floating-rate bonds project future index rates from `curve` (and use `fixing_rate`
+    or `terms.coupon_rate` for an already-reset active period). Callable bonds are
+    priced to worst across call dates and maturity (NOT option-adjusted).
+    """
+    if valuation_date is None and settlement_date is None:
+        valuation_date = curve.valuation_date
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    if settle < curve.valuation_date:
+        raise ValueError(
+            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
+        )
+
+    sched = generate_bond_schedule(terms)
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    accrued = accrued_interest(
+        terms, settle, schedule=sched, curve=curve, fixing_rate=fixing_rate
+    )
+    t_settle = curve.time_from_date(settle)
+    df_settle = curve.discount_factor(t_settle)
+
+    def _price_workout(
+        future_cfs: tuple[CashFlowRow, ...],
+        w_date: date | None = None,
+        w_type: str = "maturity",
+    ) -> PricingResult:
+        cf_curve_times = np.array(
+            [curve.time_from_date(cf.payment_date) for cf in future_cfs], dtype=np.float64
+        )
+        base_dfs = curve.discount_factors_at(cf_curve_times) / df_settle
+        t_from_settle = cf_curve_times - t_settle
+        amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
+        dirty, _ = _curve_pv_and_deriv(
+            amounts, base_dfs, t_from_settle, float(z_spread_value), spread_compounding
+        )
+        clean = dirty - accrued
+        ytm_val = _solve_ytm_for_cash_flows(
+            terms, future_cfs, settle, dirty, comp_freq
+        )
+        return PricingResult(
+            bond_id=terms.bond_id,
+            settlement_date=settle,
+            clean_price=clean,
+            dirty_price=dirty,
+            accrued_interest=accrued,
+            ytm=ytm_val,
+            compounding_frequency=comp_freq,
+            cash_flows=future_cfs,
+            workout_date=w_date,
+            workout_type=w_type,
+            is_option_adjusted=False,
+        )
+
+    if terms.bond_type == BondType.CALLABLE:
+        best: PricingResult | None = None
+        for w_date, w_type, call_opt in _callable_workouts(terms, settle, sched):
+            all_cfs = build_cash_flows(terms, schedule=sched, call_option=call_opt)
+            future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+            if not future_cfs:
+                continue
+            cand = _price_workout(future_cfs, w_date=w_date, w_type=w_type)
+            if best is None or cand.clean_price < best.clean_price:
+                best = cand
+        if best is None:
+            raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
+        return best
+
+    all_cfs = build_cash_flows(
+        terms, schedule=sched, curve=curve, fixing_rate=fixing_rate
+    )
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
+    return _price_workout(future_cfs)
+
+
+def z_spread(
+    terms: BondTermSheet,
+    curve: ZeroCurve,
+    *,
+    clean_price: float | None = None,
+    dirty_price: float | None = None,
+    valuation_date: date | None = None,
+    settlement_date: date | None = None,
+    compounding: int = 0,
+    fixing_rate: float | None = None,
+    tol: float = 1e-12,
+    max_iter: int = 100,
+) -> float:
+    """Solve for the constant Z-spread (or Z-spread to worst for callable bonds)."""
+    if (clean_price is None) == (dirty_price is None):
+        raise ValueError("Provide exactly one of clean_price or dirty_price")
+    if compounding not in (0, 1, 2, 4, 12):
+        raise ValueError(f"compounding must be 0 or in (1, 2, 4, 12), got {compounding}")
+
+    if valuation_date is None and settlement_date is None:
+        valuation_date = curve.valuation_date
+    settle = resolve_settlement_date(
+        terms, valuation_date=valuation_date, settlement_date=settlement_date
+    )
+    if settle < curve.valuation_date:
+        raise ValueError(
+            f"settlement_date ({settle.isoformat()}) cannot be before curve.valuation_date ({curve.valuation_date.isoformat()})"
+        )
+
+    sched = generate_bond_schedule(terms)
+    accrued = accrued_interest(
+        terms, settle, schedule=sched, curve=curve, fixing_rate=fixing_rate
+    )
+    raw_input = clean_price if clean_price is not None else dirty_price
+    if (
+        isinstance(raw_input, bool)
+        or not isinstance(raw_input, (int, float))
+        or not math.isfinite(float(raw_input))
+    ):
+        raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
+
+    target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
+    if target_dirty <= 0.0:
+        raise SolverConvergenceError(
+            f"Target dirty price must be strictly positive, got {target_dirty}"
+        )
+
+    if terms.bond_type == BondType.CALLABLE:
+        spreads: list[float] = []
+        for _, _, call_opt in _callable_workouts(terms, settle, sched):
+            all_cfs = build_cash_flows(terms, schedule=sched, call_option=call_opt)
+            future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+            if not future_cfs:
+                continue
+            spreads.append(
+                _solve_z_for_cash_flows(
+                    terms,
+                    future_cfs,
+                    curve,
+                    settle,
+                    target_dirty,
+                    compounding,
+                    tol=tol,
+                    max_iter=max_iter,
+                )
+            )
+        if not spreads:
+            raise SolverConvergenceError("No remaining cash flows after settlement_date")
+        return min(spreads)
+
+    all_cfs = build_cash_flows(
+        terms, schedule=sched, curve=curve, fixing_rate=fixing_rate
+    )
+    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
+    if not future_cfs:
+        raise SolverConvergenceError("No remaining cash flows after settlement_date")
+
+    return _solve_z_for_cash_flows(
+        terms,
+        future_cfs,
+        curve,
+        settle,
+        target_dirty,
+        compounding,
+        tol=tol,
+        max_iter=max_iter,
     )

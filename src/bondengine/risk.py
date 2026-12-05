@@ -11,12 +11,8 @@ import numpy as np
 from bondengine.curve import ZeroCurve
 from bondengine.pricing import (
     _discount_times,
-    accrued_interest,
-    build_cash_flows,
-    generate_bond_schedule,
     price_from_curve,
     price_from_yield,
-    resolve_settlement_date,
 )
 from bondengine.rounding import round_price, round_rate
 from bondengine.termsheet import BondTermSheet
@@ -94,29 +90,27 @@ def compute_risk_metrics(
     settlement_date: date | None = None,
     compounding_frequency: int | None = None,
 ) -> RiskMetrics:
-    """Compute analytic Macaulay duration, modified duration, convexity, and DV01."""
-    comp_freq = compounding_frequency or terms.effective_compounding_frequency
-    settle = resolve_settlement_date(
-        terms, valuation_date=valuation_date, settlement_date=settlement_date
-    )
-    sched = generate_bond_schedule(terms)
-    all_cfs = build_cash_flows(terms, schedule=sched)
-    future_cfs = tuple(cf for cf in all_cfs if cf.payment_date > settle)
-    if not future_cfs:
-        raise ValueError(f"No remaining cash flows after settlement_date {settle.isoformat()}")
+    """Compute analytic Macaulay duration, modified duration, convexity, and DV01.
 
-    times = _discount_times(terms, future_cfs, settle, comp_freq)
+    For callable bonds, risk is computed on the worst-workout cash flows at `ytm`
+    (not option-adjusted).
+    """
+    comp_freq = compounding_frequency or terms.effective_compounding_frequency
+    priced = price_from_yield(
+        terms,
+        ytm,
+        valuation_date=valuation_date,
+        settlement_date=settlement_date,
+        compounding_frequency=comp_freq,
+    )
+    future_cfs = priced.cash_flows
+    times = _discount_times(terms, future_cfs, priced.settlement_date, comp_freq)
     amounts = np.array([cf.total_cash_flow for cf in future_cfs], dtype=np.float64)
 
-    base = 1.0 + ytm / comp_freq
-    if base <= 0.0:
-        raise ValueError(f"ytm ({ytm}) must be > -{comp_freq}")
-
+    base = 1.0 + float(ytm) / comp_freq
     dfs = np.power(base, -comp_freq * times)
     pvs = amounts * dfs
-    dirty = float(np.sum(pvs))
-    accrued = accrued_interest(terms, settle, schedule=sched)
-    clean = dirty - accrued
+    dirty = priced.dirty_price
 
     mac = float(np.dot(times, pvs) / dirty)
     mod = mac / base
@@ -125,10 +119,10 @@ def compute_risk_metrics(
 
     return RiskMetrics(
         bond_id=terms.bond_id,
-        settlement_date=settle,
-        clean_price=clean,
+        settlement_date=priced.settlement_date,
+        clean_price=priced.clean_price,
         dirty_price=dirty,
-        accrued_interest=accrued,
+        accrued_interest=priced.accrued_interest,
         ytm=float(ytm),
         macaulay_duration=mac,
         modified_duration=mod,
@@ -261,6 +255,7 @@ def key_rate_durations(
     spread_compounding: int = 0,
     valuation_date: date | None = None,
     settlement_date: date | None = None,
+    fixing_rate: float | None = None,
 ) -> KeyRateDurationReport:
     """Compute effective duration, effective convexity, and tent-shifted key rate durations."""
     if bump_bp <= 0.0:
@@ -277,6 +272,7 @@ def key_rate_durations(
         spread_compounding=spread_compounding,
         valuation_date=valuation_date,
         settlement_date=settlement_date,
+        fixing_rate=fixing_rate,
     )
     p0 = base_res.dirty_price
 
@@ -287,6 +283,7 @@ def key_rate_durations(
         z_spread_value=z_spread_value,
         spread_compounding=spread_compounding,
         settlement_date=base_res.settlement_date,
+        fixing_rate=fixing_rate,
     ).dirty_price
     p_par_dn = price_from_curve(
         terms,
@@ -294,6 +291,7 @@ def key_rate_durations(
         z_spread_value=z_spread_value,
         spread_compounding=spread_compounding,
         settlement_date=base_res.settlement_date,
+        fixing_rate=fixing_rate,
     ).dirty_price
 
     eff_dur = (p_par_dn - p_par_up) / (2.0 * bump * p0)
@@ -314,6 +312,7 @@ def key_rate_durations(
             z_spread_value=z_spread_value,
             spread_compounding=spread_compounding,
             settlement_date=base_res.settlement_date,
+            fixing_rate=fixing_rate,
         ).dirty_price
         p_dn = price_from_curve(
             terms,
@@ -321,6 +320,7 @@ def key_rate_durations(
             z_spread_value=z_spread_value,
             spread_compounding=spread_compounding,
             settlement_date=base_res.settlement_date,
+            fixing_rate=fixing_rate,
         ).dirty_price
 
         krd_map[t] = (p_dn - p_up) / (2.0 * bump * p0)
