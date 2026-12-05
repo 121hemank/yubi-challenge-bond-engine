@@ -3,7 +3,7 @@
 - **Candidate Name**: HEMANK PATEL
 - **College & Roll Number**: VIT Bhopal University 23BCE10245
 - **GitHub Link**: `https://github.com/121hemank/yubi-challenge-bond-engine.git`
-- * Commit Hash: Sent to the campus coordinator with the repository link (a commit cannot contain its own SHA).
+- **Commit Hash**: Sent to the campus coordinator with the repository link (a commit cannot contain its own SHA).
 
 ## 1. Problem Definition
 Build a deterministic fixed-income valuation, risk, and demand-elasticity engine in Python 3.12 and NumPy, verified offline against QuantLib. The engine must strictly validate JSON term sheets and support five day counts, business-day calendars, stubbed schedules, par/zero curve bootstrapping, fixed, zero-coupon, amortising, floating, and callable bonds, analytic and key-rate risk, and log-log demand elasticity.
