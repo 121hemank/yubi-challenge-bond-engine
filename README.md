@@ -52,7 +52,7 @@ docker build -t bondengine:latest .
 docker run --rm bondengine:latest sh -c "pytest -q && bondengine demo --data-dir data"
 ```
 
-*(Note: Docker and `make` were not available on PATH in the Windows development environment; `.github/workflows/ci.yml` builds and runs the Docker container on `ubuntu-latest`.)*
+*(Note: Docker and `make` were not available on PATH in the Windows development environment; `.github/workflows/ci.yml` builds and runs the Docker container on `ubuntu-24.04`.)*
 
 ## Benchmarks
 

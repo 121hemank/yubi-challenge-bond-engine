@@ -811,6 +811,12 @@ def yield_to_maturity(
     ):
         raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
 
+    if float(raw_input) <= 0.0:
+        label = "clean_price" if clean_price is not None else "dirty_price"
+        raise SolverConvergenceError(
+            f"{label} must be strictly positive, got {raw_input}"
+        )
+
     target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
     if target_dirty <= 0.0:
         raise SolverConvergenceError(
@@ -1173,6 +1179,12 @@ def z_spread(
         or not math.isfinite(float(raw_input))
     ):
         raise SolverConvergenceError(f"Price must be a finite number, got {raw_input!r}")
+
+    if float(raw_input) <= 0.0:
+        label = "clean_price" if clean_price is not None else "dirty_price"
+        raise SolverConvergenceError(
+            f"{label} must be strictly positive, got {raw_input}"
+        )
 
     target_dirty = float(raw_input) + accrued if clean_price is not None else float(raw_input)
     if target_dirty <= 0.0:

@@ -38,3 +38,8 @@
    - **What happened**: CI run #7 passed `make-run`, while the `test` job failed at `actions/setup-python@v5` with: `The version '3.12.10' with architecture 'x64' was not found for Ubuntu 26.04`.
    - **Diagnosis**: Pinning `python-version: "3.12.10"` while leaving the runner unpinned as `runs-on: ubuntu-latest` exposed the job when `ubuntu-latest` moved to Ubuntu 26.04, which lacked a `3.12.10` binary cache in `setup-python`.
    - **Fix**: Pinned `runs-on: ubuntu-24.04` for both `test` and `make-run` jobs in `.github/workflows/ci.yml` while keeping `python-version: "3.12.10"` pinned.
+
+7. **Post-Audit Review — Non-positive `clean_price` accepted when `clean_price + accrued > 0` (`src/bondengine/pricing.py`)**
+   - **What happened**: Found in a code review by Claude: `yield_to_maturity` and `z_spread` only checked `target_dirty <= 0.0`, so `clean_price <= 0.0` (e.g. `0.0` or `-0.5`) was silently accepted whenever accrued interest exceeded `|clean_price|`.
+   - **Diagnosis**: Input price positivity should be validated directly on the supplied `clean_price` or `dirty_price` before adding accrued interest.
+   - **Fix**: Added an explicit `float(raw_input) <= 0.0` check in both `yield_to_maturity` and `z_spread` raising `SolverConvergenceError` (a `ValueError` subclass) with a clear `clean_price`/`dirty_price` error message, plus regression tests in `tests/test_pricing.py`.

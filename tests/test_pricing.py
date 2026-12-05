@@ -196,6 +196,13 @@ def test_invalid_settlement_and_solver_non_convergence() -> None:
         yield_to_maturity(terms, dirty_price=0.0, settlement_date=date(2024, 6, 15))
     with pytest.raises(SolverConvergenceError, match="strictly positive"):
         yield_to_maturity(terms, clean_price=-5.0, settlement_date=date(2024, 6, 15))
+    # Even when accrued > |clean_price| (so dirty > 0), clean_price <= 0 must be rejected.
+    with pytest.raises(ValueError, match="clean_price must be strictly positive"):
+        yield_to_maturity(terms, clean_price=0.0, settlement_date=date(2024, 6, 15))
+    with pytest.raises(ValueError, match="clean_price must be strictly positive"):
+        yield_to_maturity(terms, clean_price=-0.5, settlement_date=date(2024, 6, 15))
+    with pytest.raises(ValueError, match="clean_price must be strictly positive"):
+        price_bond(terms, clean_price=0.0, settlement_date=date(2024, 6, 15))
     with pytest.raises(SolverConvergenceError, match="finite number"):
         yield_to_maturity(terms, clean_price=float("nan"), settlement_date=date(2024, 6, 15))
     with pytest.raises(SolverConvergenceError, match="did not converge"):
