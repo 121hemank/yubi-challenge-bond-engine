@@ -1,7 +1,7 @@
 # Problem 1 — High-Precision Bond Pricing Engine
 
-- **Candidate Name**: `<CANDIDATE_NAME>`
-- **College & Roll Number**: `<COLLEGE_NAME>` / `<ROLL_NUMBER>`
+- **Candidate Name**: HEMANK PATEL
+- **College & Roll Number**: VIT Bhopal University 23BCE10245
 - **GitHub Link**: `https://github.com/121hemank/yubi-challenge-bond-engine.git`
 - **Commit Hash**: `<FINAL_COMMIT_SHA_SENT_TO_COORDINATOR>` *(A commit cannot contain its own SHA; final SHA will be sent separately to the coordinator.)*
 
